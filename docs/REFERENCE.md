@@ -6,31 +6,49 @@ and release information. For installation and common usage, see the [README](../
 ## Template Reference
 
 Templates take the expression to the left of the dot as `{expr}`. `{indent}` is
-the leading indentation of the input line. These are the built-in templates:
+the leading indentation of the input line. Custom templates can also define
+numbered Tab stops (`${1:default}`, `$1`), a final cursor position (`$0`), and
+literal dollar signs (`$$`).
 
-| Name | Expansion |
-| --- | --- |
-| `print` | `print({expr})` |
-| `len` | `len({expr})` |
-| `not` | `not {expr}` |
-| `par` | `({expr})` |
-| `var` | `key = {expr}`; selects `key` |
-| `await` | `await {expr}` |
-| `return` | `return {expr}` |
-| `if` | `if {expr}:` with an indented `pass` |
-| `while` | `while {expr}:` with an indented blank body |
-| `for` | `for item in {expr}:` with an indented `pass` |
-| `fori` | `for i, value in enumerate({expr}):` with an indented `pass` |
-| `ef` | `if {expr}:`, `elif cond:`, and `else:` branches, each with `pass` |
-| `raise` | `raise {expr}` |
-| `yield` | `yield {expr}` |
-| `str` | `str({expr})` |
-| `list` | `list({expr})` |
-| `set` | `set({expr})` |
-| `dict` | `dict({expr})` |
-| `tuple` | `tuple({expr})` |
-| `type` | `type({expr})` |
-| `range` | `range({expr})` |
+These are the built-in templates:
+
+| Name | Scope | Expansion |
+| --- | --- | --- |
+| `print` | statement | `print({expr})` |
+| `len` | expression | `len({expr})` |
+| `not` | expression | `not {expr}` |
+| `par` | expression | `({expr})` |
+| `var` | statement | `key = {expr}`; selects `key` |
+| `await` | expression | `await {expr}` |
+| `return` | statement | `return {expr}` |
+| `if` | statement | `if {expr}:` with an indented `pass` |
+| `ifn` | statement | `if {expr} is None:` with an indented `pass` |
+| `ifnn` | statement | `if {expr} is not None:` with an indented `pass` |
+| `while` | statement | `while {expr}:` with an indented blank body |
+| `for` | statement | `for item in {expr}:` with an indented `pass` |
+| `fori` | statement | `for i, value in enumerate({expr}):` with an indented `pass` |
+| `ef` | statement | `if {expr}:`, `elif cond:`, and `else:` branches, each with `pass` |
+| `try` | statement | `try:` wrapping `{expr}` with `except Exception as exc:` and `pass` |
+| `raise` | statement | `raise {expr}` |
+| `yield` | statement | `yield {expr}` |
+| `str` | expression | `str({expr})` |
+| `repr` | expression | `repr({expr})` |
+| `bool` | expression | `bool({expr})` |
+| `int` | expression | `int({expr})` |
+| `float` | expression | `float({expr})` |
+| `list` | expression | `list({expr})` |
+| `set` | expression | `set({expr})` |
+| `dict` | expression | `dict({expr})` |
+| `tuple` | expression | `tuple({expr})` |
+| `sorted` | expression | `sorted({expr})` |
+| `type` | expression | `type({expr})` |
+| `range` | expression | `range({expr})` |
+
+Expression-scoped templates work both at the start of a line and inline inside
+assignments, calls, conditions, comprehensions, and `return` statements (for
+example `n = items.len<Tab>` -> `n = len(items)` or `if flag.not<Tab>` ->
+`if not flag`). Statement-scoped templates only trigger at the start of a
+statement.
 
 Integer literals used with `.for` or `.fori` are wrapped in `range(...)`.
 Signed and underscored integer literals are recognized. A variable such as `n`
@@ -39,20 +57,27 @@ is left unchanged because completion cannot know its runtime type. Thus
 `enumerate(items)`.
 
 When a partial name matches multiple templates, the completion menu lists each
-match. In particular, `.f` can show both `for` and `fori`; Tab on the exact
-`.if` suffix expands `if`.
+match with a single-line preview (`↵` marks line breaks). In particular, `.f`
+shows `float`, `for`, and `fori`; Tab on the exact `.for` or `.if` suffix
+expands immediately, and pressing Enter on a highlighted postfix completion in
+the menu applies it and activates its placeholders.
 
 ## Placeholder and Tab Behavior
 
-For built-in `.var`, `.for`, `.if`, `.fori`, and `.ef` templates, Tab accepts
-the selected placeholder and advances to the next one. Shift+Tab selects the
-previous placeholder. Typing replaces the selected text. After the final stop,
-Tab accepts it and places the cursor after the expansion. Enter accepts the
-selected `.var` name; press Enter again to submit the input.
+For built-in placeholder templates (`.var`, `.for`, `.fori`, `.if`, `.ifn`,
+`.ifnn`, `.ef`, `.try`) and any custom template using `${1:default}`, `$1`, or
+`$0`, Tab accepts the current stop and advances to the next one. Shift+Tab
+selects the previous stop. Typing replaces the selected text in both Emacs and
+Vi editing modes. Pressing Escape cancels the placeholder session without
+deleting text, and Undo restores the pre-expansion expression. After the final
+stop, Tab accepts it and places the cursor at `$0` (or at the end of the
+expansion). Enter accepts a selected placeholder; once you type your own code
+into the final stop, Enter submits or inserts a newline normally.
 
-The built-in placeholder behavior is enabled only when the corresponding
-template retains its built-in definition. Overriding a built-in template
-disables its special selection behavior.
+Built-in placeholder selections for `.var`, `.for`, `.fori`, `.if`, `.ifn`,
+`.ifnn`, and `.ef` apply when the template retains its built-in definition. If
+you override a built-in template and want custom Tab stops, use `${1:default}`
+and `$0` syntax directly in your template string.
 
 ### Smart Tab Jump
 
@@ -76,11 +101,13 @@ active placeholder and an exact postfix template first, then falls back to
 IPython completion, closer movement, or indentation. Ambiguous `< >`, colon,
 and comma are not treated as closers.
 
-Disable smart Tab jump while retaining postfix completion with:
+Disable smart Tab jump persistently in `ipython_config.py` with:
 
 ```python
 c.PostfixCompletionConfig.smart_tab_jump = False
 ```
+
+Or toggle it at runtime with `%postfix_template smart_tab off` / `on`.
 
 ## Runtime Template Commands
 
@@ -88,19 +115,29 @@ Add or override a template for the current IPython session:
 
 ```python
 %postfix_template add debug "print({expr}=)"
-%postfix_template add forin "for item in {expr}:\n{indent}    pass"
+%postfix_template add withopen "with open({expr}, ${1:'r'}) as ${2:fh}:\n{indent}    $0"
 ```
 
 Disable, reset one, or reset all runtime changes:
 
 ```python
 %postfix_template remove tuple
-%postfix_template reset forin
+%postfix_template reset withopen
 %postfix_template reset --all
 ```
 
-Runtime changes last only for the current session. Use
-`%postfix_template list` to see built-in, custom, and disabled entries.
+Inspect templates, toggle Smart Tab jump, export persistent config, or show help:
+
+```python
+%postfix_template list
+%postfix_template smart_tab off
+%postfix_template smart_tab on
+%postfix_template smart_tab status
+%postfix_template export
+%postfix_template help
+```
+
+Runtime changes last only for the current session.
 
 Persistent configuration belongs in
 `~/.ipython/profile_default/ipython_config.py` by default. Create the profile
@@ -109,8 +146,9 @@ with `ipython profile create`; locate the active path with
 the IPython directory. See the [official IPython configuration guide](https://ipython.readthedocs.io/en/stable/development/config.html).
 
 Template names must match `[A-Za-z_][A-Za-z0-9_]*`. Templates must include
-`{expr}` and may also use `{indent}`. No other fields, conversions, or format
-specifiers are allowed.
+`{expr}` and may also use `{indent}`, numbered snippet stops (`${1:default}`,
+`$1`), final cursor position (`$0`), and literal `$$`. No other format fields,
+conversions, or format specifiers are allowed.
 
 ## Development
 

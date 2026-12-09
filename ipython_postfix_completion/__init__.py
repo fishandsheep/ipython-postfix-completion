@@ -2,274 +2,69 @@
 
 from __future__ import annotations
 
-import ast
-import io
-import re
-import string
-import tokenize
-from collections.abc import Callable
-from dataclasses import dataclass
-
 from IPython.core.completer import (
     CompletionContext,
     SimpleCompletion,
     context_matcher,
 )
-from IPython.core.error import UsageError
 from IPython.terminal.ptutils import IPythonPTCompleter
-from traitlets import Bool, Unicode
-from traitlets import Dict as TraitletsDict
-from traitlets import List as TraitletsList
-from traitlets.config.configurable import Configurable
 
-_POSTFIX_RE = re.compile(r"^(?P<indent>[ \t]*)(?P<body>.*)\.(?P<prefix>[A-Za-z_]*)$")
-_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_STATE_NAME = "postfix_completion"
-_STYLE = "bg:#44475a #f8f8f2"
-_SELECTED_STYLE = "bg:#6272a4 #ffffff"
-_TEMPLATE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_ALLOWED_TEMPLATE_FIELDS = {"expr", "indent"}
-_MAGIC_NAME = "postfix_template"
-_NO_MAGIC = object()
-_NO_MAGIC_ATTR = object()
-_ACTIVE_STATE: PostfixState | None = None
-_VAR_TEMPLATE = "key = {expr}"
-_VAR_PLACEHOLDER = "key"
-_FOR_TEMPLATE = "for item in {expr}:\n{indent}    pass"
-_FORI_TEMPLATE = "for i, value in enumerate({expr}):\n{indent}    pass"
-_IF_TEMPLATE = "if {expr}:\n{indent}    pass"
-_EF_TEMPLATE = (
-    "if {expr}:\n{indent}    pass\n{indent}elif cond:\n{indent}    pass"
-    "\n{indent}else:\n{indent}    pass"
+from .config import (
+    DEFAULT_SELECTED_STYLE as _SELECTED_STYLE,
 )
-_TEMPLATE_PLACEHOLDERS = {
-    "for": (_FOR_TEMPLATE, ("item", "pass")),
-    "fori": (_FORI_TEMPLATE, ("i", "value", "pass")),
-    "if": (_IF_TEMPLATE, ("pass",)),
-    "ef": (_EF_TEMPLATE, ("pass", "cond", "pass", "pass")),
-}
-_PLACEHOLDER_ATTR = "_postfix_completion_placeholder"
-_OPENING_BRACKETS = {"(": ")", "[": "]", "{": "}"}
-_CLOSING_BRACKETS = {closer: opener for opener, closer in _OPENING_BRACKETS.items()}
-_STRING_START_RE = re.compile(r"(?i)^(?P<prefix>[rubf]*)(?P<quote>'''|\"\"\"|'|\")")
+from .config import (
+    DEFAULT_STYLE as _STYLE,
+)
+from .config import (
+    MAGIC_NAME as _MAGIC_NAME,
+)
+from .config import (
+    NO_MAGIC as _NO_MAGIC,
+)
+from .config import (
+    NO_MAGIC_ATTR as _NO_MAGIC_ATTR,
+)
+from .config import (
+    STATE_NAME as _STATE_NAME,
+)
+from .config import (
+    PostfixCompletionConfig,
+    PostfixState,
+)
+from .magic import make_magic as _make_magic
+from .parser import parse_postfix_target as _parse_postfix_target
+from .placeholders import accept_placeholder as _accept_placeholder
+from .placeholders import cancel_placeholder as _cancel_placeholder
+from .placeholders import has_active_placeholder as _has_active_placeholder
+from .placeholders import has_selected_placeholder as _has_selected_placeholder
+from .placeholders import (
+    replace_selected_placeholder as _replace_selected_placeholder,
+)
+from .placeholders import reverse_placeholder as _reverse_placeholder
+from .placeholders import select_placeholders as _select_placeholders
+from .smart_tab import (
+    fstring_brace_is_closing as _fstring_brace_is_closing,  # noqa: F401
+)
+from .smart_tab import jump_over_closer as _jump_over_closer
+from .smart_tab import smart_tab_jump_width as _smart_tab_jump_width
+from .templates import DEFAULT_TEMPLATES, RenderedTemplate
+from .templates import is_statement_template as _is_statement_template
+from .templates import render_candidate as _render_candidate
+from .templates import render_candidate_with_stops as _render_candidate_with_stops
+from .templates import validate_template_name as _validate_template_name
+from .templates import validate_templates as _validate_templates
 
+__all__ = [
+    "DEFAULT_TEMPLATES",
+    "PostfixCompletionConfig",
+    "PostfixPTCompleter",
+    "PostfixState",
+    "load_ipython_extension",
+    "postfix_matcher",
+    "unload_ipython_extension",
+]
 
-class _TemplateFormatter(string.Formatter):
-    def get_value(self, key, args, kwargs):
-        if isinstance(key, str):
-            return kwargs[key]
-        return super().get_value(key, args, kwargs)
-
-
-_FORMATTER = _TemplateFormatter()
-
-
-DEFAULT_TEMPLATES: dict[str, str] = {
-    "print": "print({expr})",
-    "len": "len({expr})",
-    "not": "not {expr}",
-    "par": "({expr})",
-    "var": _VAR_TEMPLATE,
-    "await": "await {expr}",
-    "return": "return {expr}",
-    "if": _IF_TEMPLATE,
-    "while": "while {expr}:\n{indent}    ",
-    "for": _FOR_TEMPLATE,
-    "fori": _FORI_TEMPLATE,
-    "ef": _EF_TEMPLATE,
-    "raise": "raise {expr}",
-    "yield": "yield {expr}",
-    "str": "str({expr})",
-    "list": "list({expr})",
-    "set": "set({expr})",
-    "dict": "dict({expr})",
-    "tuple": "tuple({expr})",
-    "type": "type({expr})",
-    "range": "range({expr})",
-}
-
-
-class PostfixCompletionConfig(Configurable):
-    """Configurable postfix completion templates."""
-
-    templates = TraitletsDict(
-        default_value={},
-        help="Postfix template strings keyed by template name.",
-    ).tag(config=True)
-    disabled_templates = TraitletsList(
-        Unicode(),
-        default_value=[],
-        help="Template names to disable.",
-    ).tag(config=True)
-    style = Unicode(
-        _STYLE,
-        help="Prompt-toolkit style for postfix completion menu entries.",
-    ).tag(config=True)
-    selected_style = Unicode(
-        _SELECTED_STYLE,
-        help="Prompt-toolkit selected style for postfix completion menu entries.",
-    ).tag(config=True)
-    smart_tab_jump = Bool(
-        True,
-        help="Move Tab over adjacent Python string and bracket closing tokens.",
-    ).tag(config=True)
-
-
-def _validate_template_name(name: str) -> None:
-    if not _TEMPLATE_NAME_RE.match(name):
-        raise UsageError(
-            f"Invalid postfix template name {name!r}: expected [A-Za-z_][A-Za-z0-9_]*"
-        )
-
-
-def _validate_template(template: str) -> None:
-    try:
-        parsed = list(_FORMATTER.parse(template))
-    except ValueError as error:
-        raise UsageError(f"Invalid postfix template: {error}") from error
-
-    fields = set()
-    for _, field_name, format_spec, conversion in parsed:
-        if field_name is None:
-            continue
-        if format_spec or conversion is not None:
-            raise UsageError(
-                "Postfix template fields must use plain {expr} or {indent}."
-            )
-        fields.add(field_name)
-
-    unknown = fields - _ALLOWED_TEMPLATE_FIELDS
-    if unknown:
-        names = ", ".join(sorted(f"{{{name}}}" for name in unknown))
-        raise UsageError(
-            "Postfix template may only use {expr} and {indent}; "
-            f"unknown field(s): {names}"
-        )
-    if "expr" not in fields:
-        raise UsageError("Postfix template must include {expr}.")
-
-
-def _validate_templates(templates: dict[str, str]) -> None:
-    for name, template in templates.items():
-        _validate_template_name(name)
-        if not isinstance(template, str):
-            raise UsageError(f"Postfix template {name!r} must be a string.")
-        _validate_template(template)
-
-
-def _render_template(template: str, expr: str, indent: str = "") -> str:
-    return _FORMATTER.format(template, expr=expr, indent=indent)
-
-
-def _is_integer_literal(expr: str) -> bool:
-    try:
-        node = ast.parse(expr, mode="eval").body
-    except SyntaxError:
-        return False
-    if isinstance(node, ast.Constant):
-        return type(node.value) is int
-    return (
-        isinstance(node, ast.UnaryOp)
-        and isinstance(node.op, (ast.UAdd, ast.USub))
-        and _is_integer_literal(ast.unparse(node.operand))
-    )
-
-
-def _render_candidate(name: str, template: str, expr: str, indent: str = "") -> str:
-    wraps_integer = _is_integer_literal(expr) and (
-        (name == "for" and template == _FOR_TEMPLATE)
-        or (name == "fori" and template == _FORI_TEMPLATE)
-    )
-    if wraps_integer:
-        expr = f"range({expr})"
-    return _render_template(template, expr, indent)
-
-
-@dataclass
-class PostfixState:
-    matcher: Callable[[CompletionContext], dict]
-    config: PostfixCompletionConfig
-    original_key_bindings: object | None = None
-    original_completer: object | None = None
-    original_magic: object = _NO_MAGIC
-    original_magic_attr: object = _NO_MAGIC_ATTR
-    runtime_templates: dict[str, str] | None = None
-    runtime_disabled_templates: set[str] | None = None
-
-    def __post_init__(self) -> None:
-        if self.runtime_templates is None:
-            self.runtime_templates = {}
-        if self.runtime_disabled_templates is None:
-            self.runtime_disabled_templates = set()
-
-    def effective_templates(self) -> dict[str, str]:
-        _validate_templates(dict(self.config.templates))
-        templates = dict(DEFAULT_TEMPLATES)
-        templates.update(self.config.templates)
-        templates.update(self.runtime_templates or {})
-        disabled = set(self.config.disabled_templates) | (
-            self.runtime_disabled_templates or set()
-        )
-        for name in disabled:
-            templates.pop(name, None)
-        return templates
-
-    def template_origin(self, name: str) -> str:
-        if name in (self.runtime_disabled_templates or set()) or name in set(
-            self.config.disabled_templates
-        ):
-            return "disabled"
-        if name in (self.runtime_templates or {}):
-            return "custom"
-        if name in self.config.templates:
-            return "custom"
-        if name in DEFAULT_TEMPLATES:
-            return "builtin"
-        return "custom"
-
-
-def _line_prefix(line: str) -> tuple[str, str, str] | None:
-    match = _POSTFIX_RE.match(line)
-    if not match:
-        return None
-    expr = match.group("body")
-    prefix = match.group("prefix")
-    if not expr or (prefix and not _PREFIX_RE.match(prefix)):
-        return None
-    return match.group("indent"), expr, prefix
-
-
-def _valid_expression(expr: str) -> bool:
-    try:
-        ast.parse(expr, mode="eval")
-    except SyntaxError:
-        return False
-
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(expr).readline))
-    except tokenize.TokenError:
-        return False
-
-    meaningful = [
-        token
-        for token in tokens
-        if token.type
-        not in {
-            tokenize.ENCODING,
-            tokenize.ENDMARKER,
-            tokenize.NL,
-            tokenize.NEWLINE,
-            tokenize.INDENT,
-            tokenize.DEDENT,
-        }
-    ]
-    if not meaningful:
-        return False
-    if any(
-        token.type in {tokenize.COMMENT, tokenize.ERRORTOKEN} for token in meaningful
-    ):
-        return False
-    return meaningful[-1].end[1] == len(expr.rstrip())
+_ACTIVE_STATE: PostfixState | None = None
 
 
 def _state_or_default(state: PostfixState | None = None) -> PostfixState | None:
@@ -292,22 +87,52 @@ def _apply_template(
 def _postfix_candidates(
     line: str, *, exact: bool = False, state: PostfixState | None = None
 ) -> tuple[str, list[str]]:
-    parsed = _line_prefix(line)
-    if parsed is None:
-        return "", []
-    indent, expr, prefix = parsed
-    if not _valid_expression(expr):
+    target = _parse_postfix_target(line)
+    if target is None:
         return "", []
 
     templates = _effective_templates(state)
+    if exact:
+        template = templates.get(target.prefix)
+        if template is None:
+            return "", []
+        if not target.at_statement_start and _is_statement_template(
+            target.prefix, template
+        ):
+            return "", []
+        return target.matched_fragment, [
+            _render_candidate(target.prefix, template, target.expr, target.indent)
+        ]
+
     names = [
         name
-        for name in templates
-        if (name == prefix if exact else name.startswith(prefix))
+        for name, template in templates.items()
+        if name.startswith(target.prefix)
+        and (target.at_statement_start or not _is_statement_template(name, template))
     ]
-    return f"{expr}.{prefix}", [
-        _render_candidate(name, templates[name], expr, indent) for name in names
+    if not names:
+        return "", []
+    return target.matched_fragment, [
+        _render_candidate(name, templates[name], target.expr, target.indent)
+        for name in names
     ]
+
+
+def _template_match(
+    fragment: str,
+    expansion: str,
+    indent: str = "",
+    state: PostfixState | None = None,
+) -> tuple[str, RenderedTemplate] | None:
+    expr, _, prefix = fragment.rpartition(".")
+    clean_expr = expr.rstrip()
+    for name, template in _effective_templates(state).items():
+        if not name.startswith(prefix):
+            continue
+        rendered = _render_candidate_with_stops(name, template, clean_expr, indent)
+        if rendered.text == expansion:
+            return name, rendered
+    return None
 
 
 def _template_name(
@@ -316,13 +141,8 @@ def _template_name(
     indent: str = "",
     state: PostfixState | None = None,
 ) -> str | None:
-    expr, _, prefix = fragment.rpartition(".")
-    for name, template in _effective_templates(state).items():
-        if not name.startswith(prefix):
-            continue
-        if _render_candidate(name, template, expr, indent) == expansion:
-            return name
-    return None
+    matched = _template_match(fragment, expansion, indent, state)
+    return matched[0] if matched is not None else None
 
 
 @context_matcher(identifier="ipython_postfix_completion")
@@ -338,378 +158,74 @@ def postfix_matcher(context: CompletionContext) -> dict:
     }
 
 
-def _expand_buffer(buffer) -> bool:
+def _activate_rendered_stops(
+    buffer,
+    expansion_start: int,
+    placeholder_ranges: list[tuple[int, int]],
+    final_cursor_offset: int,
+) -> None:
+    final_cursor = expansion_start + final_cursor_offset
+    if placeholder_ranges:
+        _select_placeholders(
+            buffer,
+            expansion_start,
+            placeholder_ranges,
+            final_cursor,
+        )
+    elif final_cursor != buffer.cursor_position:
+        buffer.cursor_position = min(final_cursor, len(buffer.text))
+
+
+def _expand_buffer(buffer, state: PostfixState | None = None) -> bool:
     document = buffer.document
     line = document.current_line_before_cursor
-    matched_fragment, candidates = _postfix_candidates(line, exact=True)
-    if len(candidates) != 1:
+    target = _parse_postfix_target(line)
+    if target is None:
         return False
-    parsed = _line_prefix(line)
-    buffer.delete_before_cursor(len(matched_fragment))
+    templates = _effective_templates(state)
+    template = templates.get(target.prefix)
+    if template is None:
+        return False
+    if not target.at_statement_start and _is_statement_template(
+        target.prefix, template
+    ):
+        return False
+    rendered = _render_candidate_with_stops(
+        target.prefix, template, target.expr, target.indent
+    )
+    if hasattr(buffer, "save_to_undo_stack"):
+        buffer.save_to_undo_stack()
+    buffer.delete_before_cursor(len(target.matched_fragment))
     expansion_start = buffer.cursor_position
-    buffer.insert_text(candidates[0])
-    placeholder_config = (
-        _TEMPLATE_PLACEHOLDERS.get(parsed[2]) if parsed is not None else None
-    )
-    if (
-        parsed is not None
-        and placeholder_config is not None
-        and _effective_templates().get(parsed[2]) == placeholder_config[0]
-    ):
-        search_from = 0
-        ranges = []
-        for placeholder_text in placeholder_config[1]:
-            start = candidates[0].index(placeholder_text, search_from)
-            end = start + len(placeholder_text)
-            ranges.append((start, end))
-            search_from = end
-        _select_placeholders(
-            buffer,
-            expansion_start,
-            ranges,
-            buffer.cursor_position,
-        )
-    elif (
-        parsed is not None
-        and parsed[2] == "var"
-        and _effective_templates().get("var") == _VAR_TEMPLATE
-    ):
-        _select_placeholder(
-            buffer,
-            expansion_start,
-            expansion_start + len(_VAR_PLACEHOLDER),
-            buffer.cursor_position,
-        )
-    return True
-
-
-def _select_placeholder(buffer, start: int, end: int, final_cursor: int) -> None:
-    _select_placeholders(buffer, start, [(start, end)], final_cursor, absolute=True)
-
-
-def _select_placeholders(
-    buffer,
-    start: int,
-    ranges: list[tuple[int, int]],
-    final_cursor: int,
-    *,
-    absolute: bool = False,
-    index: int = 0,
-) -> None:
-    from prompt_toolkit.selection import SelectionState, SelectionType
-
-    if not absolute:
-        ranges = [(start + left, start + right) for left, right in ranges]
-    setattr(buffer, _PLACEHOLDER_ATTR, (ranges, index, final_cursor))
-    left, right = ranges[index]
-    buffer.cursor_position = right
-    buffer.selection_state = SelectionState(left, SelectionType.CHARACTERS)
-    buffer.selection_state.enter_shift_mode()
-
-
-def _has_active_placeholder(buffer) -> bool:
-    placeholder = getattr(buffer, _PLACEHOLDER_ATTR, None)
-    selection = buffer.selection_state
-    if placeholder is None:
-        return False
-    ranges, index, _ = placeholder
-    start, end = ranges[index]
-    return (selection is None and len(ranges) > 1) or (
-        selection is not None
-        and selection.shift_mode
-        and selection.original_cursor_position == start
-        and buffer.cursor_position == end
-        and (len(ranges) > 1 or buffer.text[start:end] == _VAR_PLACEHOLDER)
-    )
-
-
-def _accept_placeholder(buffer) -> bool:
-    if not _has_active_placeholder(buffer):
-        return False
-    ranges, index, final_cursor = _update_placeholder_after_edit(buffer)
-    if buffer.selection_state is not None:
-        buffer.exit_selection()
-    if index + 1 < len(ranges):
-        _select_placeholders(
-            buffer, 0, ranges, final_cursor, absolute=True, index=index + 1
-        )
-    else:
-        delattr(buffer, _PLACEHOLDER_ATTR)
-        buffer.cursor_position = final_cursor
-    return True
-
-
-def _update_placeholder_after_edit(buffer):
-    ranges, index, final_cursor = getattr(buffer, _PLACEHOLDER_ATTR)
-    if buffer.selection_state is None:
-        start, old_end = ranges[index]
-        new_end = buffer.cursor_position
-        delta = new_end - old_end
-        final_cursor += delta
-        ranges = [
-            (start, new_end)
-            if stop == index
-            else (left + delta, right + delta)
-            if stop > index
-            else (left, right)
-            for stop, (left, right) in enumerate(ranges)
-        ]
-        setattr(buffer, _PLACEHOLDER_ATTR, (ranges, index, final_cursor))
-    return ranges, index, final_cursor
-
-
-def _reverse_placeholder(buffer) -> bool:
-    if not _has_active_placeholder(buffer):
-        return False
-    ranges, index, final_cursor = _update_placeholder_after_edit(buffer)
-    previous_index = max(0, index - 1)
-    _select_placeholders(
+    buffer.insert_text(rendered.text)
+    _activate_rendered_stops(
         buffer,
-        0,
-        ranges,
-        final_cursor,
-        absolute=True,
-        index=previous_index,
+        expansion_start,
+        rendered.placeholder_ranges,
+        rendered.final_cursor_offset,
     )
     return True
 
 
-def _line_offsets(source: str) -> list[int]:
-    offsets = [0]
-    offsets.extend(match.end() for match in re.finditer("\n", source))
-    return offsets
-
-
-def _absolute_token_position(
-    position: tuple[int, int], line_offsets: list[int], source_length: int
-) -> int:
-    row, column = position
-    if 0 < row <= len(line_offsets):
-        return min(line_offsets[row - 1] + column, source_length)
-    return source_length
-
-
-def _python_tokens(source: str) -> list[tuple[tokenize.TokenInfo, int, int]]:
-    line_offsets = _line_offsets(source)
-    tokens: list[tuple[tokenize.TokenInfo, int, int]] = []
-    generator = tokenize.generate_tokens(io.StringIO(source).readline)
-    try:
-        for token in generator:
-            start = _absolute_token_position(token.start, line_offsets, len(source))
-            end = _absolute_token_position(token.end, line_offsets, len(source))
-            tokens.append((token, start, end))
-    except (IndentationError, SyntaxError, tokenize.TokenError):
-        # Incomplete interactive input is normal. Tokens emitted before the
-        # error still describe whether the adjacent closer is syntactic.
-        pass
-    return tokens
-
-
-def _string_parts(value: str) -> tuple[str, str] | None:
-    match = _STRING_START_RE.match(value)
-    if match is None:
-        return None
-    return match.group("prefix"), match.group("quote")
-
-
-def _quoted_string_end(value: str, quote_start: int) -> int:
-    quote = value[quote_start : quote_start + 3]
-    delimiter = quote if quote in {"'''", '"""'} else value[quote_start]
-    index = quote_start + len(delimiter)
-    while index < len(value):
-        if value.startswith(delimiter, index):
-            backslashes = 0
-            before = index - 1
-            while before >= quote_start and value[before] == "\\":
-                backslashes += 1
-                before -= 1
-            if backslashes % 2 == 0:
-                return index + len(delimiter)
-        index += 1
-    return len(value)
-
-
-def _fstring_brace_is_closing(value: str, cursor: int) -> bool:
-    parts = _string_parts(value)
-    if parts is None:
+def _accept_menu_postfix_completion(buffer) -> bool:
+    complete_state = buffer.complete_state
+    if complete_state is None:
         return False
-    prefix, quote = parts
-    if "f" not in prefix.lower() or not value.endswith(quote):
+    completion = complete_state.current_completion
+    if completion is None or completion.display_meta_text != "postfix":
         return False
-
-    content_start = len(prefix) + len(quote)
-    content_end = len(value) - len(quote)
-    if not (content_start <= cursor < content_end) or value[cursor] != "}":
-        return False
-
-    # Each context is [kind, is_format_spec, bracket_stack]. Literal f-string
-    # text and Python replacement expressions follow different brace rules.
-    contexts: list[list[object]] = [["literal", False, []]]
-    index = content_start
-    while index <= cursor and contexts:
-        kind, is_format_spec, bracket_stack = contexts[-1]
-        character = value[index]
-
-        if kind == "literal":
-            if character == "{" and value.startswith("{{", index):
-                index += 2
-                continue
-            if character == "{":
-                contexts.append(["expression", False, []])
-                index += 1
-                continue
-            if character == "}" and is_format_spec:
-                if index == cursor:
-                    return True
-                contexts.pop()
-                index += 1
-                continue
-            if character == "}" and value.startswith("}}", index):
-                index += 2
-                continue
-            if character == "}":
-                return False
-            index += 1
-            continue
-
-        assert isinstance(bracket_stack, list)
-        if character in {"'", '"'}:
-            string_end = _quoted_string_end(value, index)
-            if index < cursor < string_end:
-                # A nested f-string can contain the candidate brace.
-                prefix_start = index
-                while prefix_start > content_start and value[prefix_start - 1] in (
-                    "rRuUbBfF"
-                ):
-                    prefix_start -= 1
-                nested = value[prefix_start:string_end]
-                if "f" in value[prefix_start:index].lower():
-                    return _fstring_brace_is_closing(nested, cursor - prefix_start)
-                return False
-            index = string_end
-            continue
-        if character == "#":
-            newline = value.find("\n", index)
-            if newline == -1 or cursor < newline:
-                return False
-            index = newline + 1
-            continue
-        if character in _OPENING_BRACKETS:
-            bracket_stack.append(character)
-            index += 1
-            continue
-        if character in _CLOSING_BRACKETS:
-            if bracket_stack:
-                if bracket_stack[-1] != _CLOSING_BRACKETS[character]:
-                    return False
-                bracket_stack.pop()
-                index += 1
-                continue
-            if character == "}":
-                if index == cursor:
-                    return True
-                contexts.pop()
-                index += 1
-                continue
-            return False
-        if character == ":" and not bracket_stack:
-            contexts[-1] = ["literal", True, []]
-            index += 1
-            continue
-        index += 1
-    return False
-
-
-def _string_closer_width(
-    source: str,
-    cursor: int,
-    tokens: list[tuple[tokenize.TokenInfo, int, int]],
-) -> int:
-    fstring_end_types = {
-        token_type
-        for token_type in (
-            getattr(tokenize, "FSTRING_END", None),
-            getattr(tokenize, "TSTRING_END", None),
-        )
-        if token_type is not None
-    }
-    for token, start, end in tokens:
-        if (
-            token.type in fstring_end_types
-            and start == cursor
-            and token.string in {"'", '"', "'''", '"""'}
-        ):
-            return len(token.string)
-        if token.type != tokenize.STRING:
-            continue
-        parts = _string_parts(token.string)
-        if parts is None:
-            continue
-        _, quote = parts
-        if end - len(quote) == cursor and source.startswith(quote, cursor):
-            return len(quote)
-    return 0
-
-
-def _bracket_closer_is_syntactic(
-    source: str,
-    cursor: int,
-    tokens: list[tuple[tokenize.TokenInfo, int, int]],
-) -> bool:
-    closer = source[cursor]
-    stack: list[str] = []
-    for token, start, _ in tokens:
-        if start > cursor:
-            break
-        if token.type != tokenize.OP or token.string not in (
-            _OPENING_BRACKETS | _CLOSING_BRACKETS
-        ):
-            continue
-        if start == cursor:
-            return (
-                token.string == closer
-                and bool(stack)
-                and (stack[-1] == _CLOSING_BRACKETS[closer])
-            )
-        if token.string in _OPENING_BRACKETS:
-            stack.append(token.string)
-        elif not stack or stack[-1] != _CLOSING_BRACKETS[token.string]:
-            return False
-        else:
-            stack.pop()
-    return False
-
-
-def _fstring_brace_fallback(
-    source: str,
-    cursor: int,
-    tokens: list[tuple[tokenize.TokenInfo, int, int]],
-) -> bool:
-    for token, start, end in tokens:
-        if token.type == tokenize.STRING and start < cursor < end:
-            return _fstring_brace_is_closing(token.string, cursor - start)
-    return False
-
-
-def _smart_tab_jump_width(source: str, cursor: int) -> int:
-    if cursor >= len(source):
-        return 0
-
-    tokens = _python_tokens(source)
-    quote_width = _string_closer_width(source, cursor, tokens)
-    if quote_width:
-        return quote_width
-
-    if source[cursor] not in _CLOSING_BRACKETS:
-        return 0
-    line_start = source.rfind("\n", 0, cursor) + 1
-    if not source[line_start:cursor].strip():
-        return 0
-    if _bracket_closer_is_syntactic(source, cursor, tokens):
-        return 1
-    if source[cursor] == "}" and _fstring_brace_fallback(source, cursor, tokens):
-        return 1
-    return 0
+    # Revert any menu preview first so the undo snapshot captures the typed text.
+    buffer.go_to_completion(None)
+    if hasattr(buffer, "save_to_undo_stack"):
+        buffer.save_to_undo_stack()
+    buffer.apply_completion(completion)
+    expansion_start = buffer.cursor_position - len(completion.text)
+    ranges = getattr(completion, "placeholder_ranges", [])
+    final_cursor_offset = getattr(
+        completion, "final_cursor_offset", len(completion.text)
+    )
+    _activate_rendered_stops(buffer, expansion_start, ranges, final_cursor_offset)
+    return True
 
 
 def _smart_tab_jump_enabled(state: PostfixState | None = None) -> bool:
@@ -727,21 +243,13 @@ def _can_smart_tab_jump(buffer, state: PostfixState | None = None) -> bool:
     return bool(_smart_tab_jump_width(buffer.text, buffer.cursor_position))
 
 
-def _jump_over_closer(buffer) -> bool:
-    width = _smart_tab_jump_width(buffer.text, buffer.cursor_position)
-    if not width:
-        return False
-    if buffer.complete_state is not None:
-        buffer.cancel_completion()
-        width = _smart_tab_jump_width(buffer.text, buffer.cursor_position)
-        if not width:
-            return False
-    buffer.cursor_position += width
-    return True
-
-
 def _insert_trigger_and_maybe_complete(buffer) -> bool:
-    buffer.insert_text(".")
+    if _has_selected_placeholder(buffer):
+        _replace_selected_placeholder(buffer, ".")
+    else:
+        if buffer.selection_state is not None:
+            buffer.cut_selection()
+        buffer.insert_text(".")
     if not _postfix_candidates(buffer.document.current_line_before_cursor)[1]:
         return False
     buffer.start_completion(select_first=False)
@@ -750,8 +258,14 @@ def _insert_trigger_and_maybe_complete(buffer) -> bool:
 
 def _make_key_bindings(state: PostfixState | None = None):
     from prompt_toolkit.application.current import get_app
-    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.filters import (
+        Condition,
+        vi_mode,
+        vi_navigation_mode,
+        vi_selection_mode,
+    )
     from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.keys import Keys
 
     key_bindings = KeyBindings()
 
@@ -771,8 +285,27 @@ def _make_key_bindings(state: PostfixState | None = None):
         return _has_active_placeholder(get_app().current_buffer)
 
     @Condition
+    def has_selected_placeholder() -> bool:
+        return _has_selected_placeholder(get_app().current_buffer)
+
+    @Condition
+    def has_selected_postfix_completion() -> bool:
+        complete_state = get_app().current_buffer.complete_state
+        if complete_state is None or complete_state.current_completion is None:
+            return False
+        return complete_state.current_completion.display_meta_text == "postfix"
+
+    @Condition
     def can_smart_tab_jump() -> bool:
         return _can_smart_tab_jump(get_app().current_buffer, state)
+
+    can_insert_trigger = (~vi_navigation_mode & ~vi_selection_mode) | (
+        vi_mode & has_selected_placeholder
+    )
+
+    @key_bindings.add("enter", filter=has_selected_postfix_completion)
+    def accept_postfix_menu_completion(event) -> None:
+        _accept_menu_postfix_completion(event.current_buffer)
 
     @key_bindings.add("tab", filter=has_active_placeholder)
     def accept_placeholder(event) -> None:
@@ -782,110 +315,70 @@ def _make_key_bindings(state: PostfixState | None = None):
     def reverse_placeholder(event) -> None:
         _reverse_placeholder(event.current_buffer)
 
-    @key_bindings.add("enter", filter=has_active_placeholder)
+    @key_bindings.add("enter", filter=has_selected_placeholder)
     def accept_placeholder_with_enter(event) -> None:
         _accept_placeholder(event.current_buffer)
 
+    @key_bindings.add("escape", filter=has_active_placeholder)
+    def cancel_active_placeholder(event) -> None:
+        _cancel_placeholder(event.current_buffer)
+
+    @key_bindings.add("backspace", filter=vi_mode & has_selected_placeholder)
+    def vi_delete_selected_placeholder(event) -> None:
+        from prompt_toolkit.key_binding.vi_state import InputMode
+
+        _replace_selected_placeholder(event.current_buffer, "")
+        event.app.vi_state.input_mode = InputMode.INSERT
+
+    def _vi_replace_selected_placeholder(event) -> None:
+        from prompt_toolkit.key_binding.vi_state import InputMode
+
+        data = event.data
+        if data and data.isprintable():
+            _replace_selected_placeholder(event.current_buffer, data)
+            event.app.vi_state.input_mode = InputMode.INSERT
+
+    # Register explicit bindings for printable ASCII so they take precedence over
+    # Vi visual-mode single-character commands (x, d, c, h, j, k, l, ...), since
+    # prompt_toolkit always prioritizes specific keys over Keys.Any.
+    vi_placeholder_filter = vi_mode & has_selected_placeholder
+    for _char in (chr(code) for code in range(32, 127)):
+        if _char != ".":
+            key_bindings.add(_char, filter=vi_placeholder_filter)(
+                _vi_replace_selected_placeholder
+            )
+    key_bindings.add(Keys.Any, filter=vi_placeholder_filter)(
+        _vi_replace_selected_placeholder
+    )
+
     @key_bindings.add("tab", filter=has_exact_postfix)
     def expand_postfix(event) -> None:
-        _expand_buffer(event.current_buffer)
+        _expand_buffer(event.current_buffer, state)
 
     @key_bindings.add("tab", filter=can_smart_tab_jump)
     def smart_tab_jump(event) -> None:
         _jump_over_closer(event.current_buffer)
 
-    @key_bindings.add(".")
+    @key_bindings.add(".", filter=can_insert_trigger)
     def insert_trigger(event) -> None:
         _insert_trigger_and_maybe_complete(event.current_buffer)
 
     return key_bindings
 
 
-def _strip_optional_quotes(value: str) -> str:
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-        try:
-            parsed = ast.literal_eval(value)
-        except (SyntaxError, ValueError):
-            return value[1:-1]
-        if isinstance(parsed, str):
-            return parsed
-    return value
+_postfix_template_magic = _make_magic(lambda: _ACTIVE_STATE)
 
 
-def _postfix_template_magic(line: str) -> None:
-    state = _ACTIVE_STATE
-    if state is None:
-        raise UsageError("Postfix completion extension is not loaded.")
-
-    command_line = line.strip()
-    if not command_line:
-        raise UsageError("Usage: %postfix_template list|add|remove|reset ...")
-
-    command, _, rest = command_line.partition(" ")
-    rest = rest.strip()
-
-    if command == "list":
-        if rest:
-            raise UsageError("Usage: %postfix_template list")
-        _list_postfix_templates(state)
-        return
-
-    if command == "add":
-        name, sep, template = rest.partition(" ")
-        if not sep or not template.strip():
-            raise UsageError("Usage: %postfix_template add NAME TEMPLATE")
-        template = _strip_optional_quotes(template)
-        _validate_template_name(name)
-        _validate_template(template)
-        assert state.runtime_templates is not None
-        assert state.runtime_disabled_templates is not None
-        state.runtime_templates[name] = template
-        state.runtime_disabled_templates.discard(name)
-        return
-
-    if command == "remove":
-        if not rest or " " in rest:
-            raise UsageError("Usage: %postfix_template remove NAME")
-        _validate_template_name(rest)
-        assert state.runtime_templates is not None
-        assert state.runtime_disabled_templates is not None
-        state.runtime_templates.pop(rest, None)
-        state.runtime_disabled_templates.add(rest)
-        return
-
-    if command == "reset":
-        if rest == "--all":
-            assert state.runtime_templates is not None
-            assert state.runtime_disabled_templates is not None
-            state.runtime_templates.clear()
-            state.runtime_disabled_templates.clear()
-            return
-        if not rest or " " in rest:
-            raise UsageError("Usage: %postfix_template reset NAME|--all")
-        _validate_template_name(rest)
-        assert state.runtime_templates is not None
-        assert state.runtime_disabled_templates is not None
-        state.runtime_templates.pop(rest, None)
-        state.runtime_disabled_templates.discard(rest)
-        return
-
-    raise UsageError("Usage: %postfix_template list|add|remove|reset ...")
-
-
-def _list_postfix_templates(state: PostfixState) -> None:
-    effective = state.effective_templates()
-    names = (
-        set(DEFAULT_TEMPLATES)
-        | set(state.config.templates)
-        | set(state.runtime_templates or {})
-        | set(state.config.disabled_templates)
-        | set(state.runtime_disabled_templates or set())
-    )
-    for name in sorted(names):
-        origin = state.template_origin(name)
-        template = effective.get(name, "<disabled>")
-        print(f"{name}\t{origin}\t{template}")
+def _format_display_preview(text: str, max_length: int = 60) -> str:
+    if "\n" not in text:
+        return (
+            text if len(text) <= max_length else text[: max_length - 1].rstrip() + "…"
+        )
+    lines = [line.strip() for line in text.splitlines()]
+    preview = " ↵ ".join(line for line in lines if line)
+    if len(preview) > max_length:
+        preview = preview[: max_length - 1].rstrip() + "…"
+    return preview
 
 
 class PostfixPTCompleter(IPythonPTCompleter):
@@ -902,40 +395,73 @@ class PostfixPTCompleter(IPythonPTCompleter):
         from IPython.core.completer import _deduplicate_completions
         from prompt_toolkit.completion import Completion
 
-        completions = _deduplicate_completions(body, ipyc.completions(body, offset))
+        completions = list(
+            _deduplicate_completions(body, ipyc.completions(body, offset))
+        )
+        state = _state_or_default()
+        config = state.config if state is not None else None
+        style = config.style if config is not None else _STYLE
+        selected_style = (
+            config.selected_style if config is not None else _SELECTED_STYLE
+        )
+
+        non_postfix_batch: list = []
+
+        def flush_non_postfix():
+            if not non_postfix_batch:
+                return
+            yield from self._wrapped._get_completions(
+                body,
+                offset,
+                cursor_position,
+                _BatchCompletion(list(non_postfix_batch)),
+            )
+            non_postfix_batch.clear()
+
         for completion in completions:
             if completion.type != "postfix":
-                yield from self._wrapped._get_completions(
-                    body, offset, cursor_position, _SingleCompletion(completion)
-                )
+                non_postfix_batch.append(completion)
                 continue
+
+            yield from flush_non_postfix()
 
             fragment = body[completion.start : completion.end]
             line_start = body.rfind("\n", 0, completion.start) + 1
-            indent = body[line_start : completion.start]
-            state = _state_or_default()
-            key = _template_name(fragment, completion.text, indent, state) or "postfix"
-            display = f".{key} -> {completion.text}"
-            config = state.config if state is not None else None
-            yield Completion(
+            line_before = body[line_start : completion.start]
+            indent = line_before[: len(line_before) - len(line_before.lstrip(" \t"))]
+            matched = _template_match(fragment, completion.text, indent, state)
+            if matched is not None:
+                key, rendered = matched
+                placeholder_ranges = rendered.placeholder_ranges
+                final_cursor_offset = rendered.final_cursor_offset
+            else:
+                key = "postfix"
+                placeholder_ranges = []
+                final_cursor_offset = len(completion.text)
+
+            display = f".{key} -> {_format_display_preview(completion.text)}"
+            pt_completion = Completion(
                 completion.text,
                 start_position=completion.start - offset,
                 display=display,
                 display_meta="postfix",
-                style=config.style if config is not None else _STYLE,
-                selected_style=(
-                    config.selected_style if config is not None else _SELECTED_STYLE
-                ),
+                style=style,
+                selected_style=selected_style,
             )
+            pt_completion.placeholder_ranges = placeholder_ranges
+            pt_completion.final_cursor_offset = final_cursor_offset
+            yield pt_completion
+
+        yield from flush_non_postfix()
 
 
-class _SingleCompletion:
-    def __init__(self, completion):
-        self._completion = completion
+class _BatchCompletion:
+    def __init__(self, completions):
+        self._completions = completions
         self.debug = False
 
     def completions(self, body, offset):
-        yield self._completion
+        yield from self._completions
 
 
 def _install_completer(ip, state: PostfixState) -> None:
